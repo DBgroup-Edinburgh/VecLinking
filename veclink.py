@@ -538,53 +538,6 @@ def test_clu(args, seed=None):
     args.transformation = "rbf"
     args.transformation_params = None
 
-    # Ablation variant configuration
-    ablation = getattr(args, 'ablation', None)
-    use_fixed_schedule = False
-    ablation_use_voting = False
-    ablation_vote_threshold = 0.5
-    ablation_use_fixed_posterior_threshold = False
-
-    if ablation == "A0":
-        # Seeds-only: single iteration, raw vote fraction, fixed threshold
-        args.max_iter = 1
-        ablation_use_voting = True
-        use_fixed_schedule = True
-        logger.info("Ablation A0: Seeds-only (1 iter, raw votes, fixed threshold 0.5)")
-    elif ablation == "A1":
-        # +Bootstrapping: multi-iteration with raw votes, fixed threshold, fixed schedule
-        ablation_use_voting = True
-        use_fixed_schedule = True
-        logger.info("Ablation A1: +Bootstrapping (raw votes, fixed threshold 0.5, fixed schedule)")
-    elif ablation == "A2":
-        # +Beta-Bernoulli posterior: replaces raw votes, still fixed threshold + fixed schedule
-        args.use_bernoulli_trials = True
-        args.overlap_inference_method = "threshold"
-        args.posterior_threshold = 0.5
-        ablation_use_fixed_posterior_threshold = True
-        use_fixed_schedule = True
-        logger.info("Ablation A2: +Beta-Bernoulli posterior (fixed threshold 0.5, fixed schedule)")
-    elif ablation == "A3":
-        # +Otsu threshold: replaces fixed threshold, still fixed schedule
-        args.use_bernoulli_trials = True
-        args.overlap_inference_method = "otsu"
-        use_fixed_schedule = True
-        logger.info("Ablation A3: +Otsu threshold (Beta-Bernoulli, Otsu, fixed schedule)")
-    elif ablation == "A4":
-        # +Adaptive schedule = Full GEH
-        args.use_bernoulli_trials = True
-        args.overlap_inference_method = "otsu"
-        use_fixed_schedule = False
-        logger.info("Ablation A4: +Adaptive schedule = Full GEH (Bernoulli + Otsu + adaptive schedule)")
-    elif ablation == "Ax":
-        # Interaction test: adaptive schedule + fixed threshold (expected to fail)
-        args.use_bernoulli_trials = True
-        args.overlap_inference_method = "threshold"
-        args.posterior_threshold = 0.5
-        ablation_use_fixed_posterior_threshold = True
-        use_fixed_schedule = False
-        logger.info("Ablation Ax: Adaptive schedule + fixed threshold 0.5 (interaction test)")
-
     # Multi-GPU setup
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     use_multi_gpu = n_gpus > 1 and args.use_gpu
@@ -1239,30 +1192,18 @@ def test_clu(args, seed=None):
         schedule_c = getattr(args, 'schedule_c', 0.3)
         sf_t = 1.0 + schedule_c * np.log(max(g_t, 1.0))
 
-        if use_fixed_schedule:
-            if force_full_refs:
-                ensemble_subset_ratio = 1.0
-                ensemble_n_ensembles = args.ensemble_n_ensembles
-            else:
-                # Truly fixed: same subset size and number of views every iteration.
-                ensemble_subset_ratio = args.ensemble_subset_ratio
-                ensemble_n_ensembles = args.ensemble_n_ensembles
-            logger.debug(f"Iteration {iteration}: Fixed schedule - ref_size={current_ref_size}, "
-                       f"subset_ratio={ensemble_subset_ratio:.3f}, n_ensembles={ensemble_n_ensembles}"
-                       f"{' (FULL REFS: too few for subsetting)' if force_full_refs else ''}")
+        # m0 = args.ensemble_n_ensembles (default 5 = ceil(2/ρ0)), ρ0 = args.ensemble_subset_ratio
+        ensemble_n_ensembles = int(np.ceil(args.ensemble_n_ensembles * sf_t))
+        if force_full_refs:
+            ensemble_subset_ratio = 1.0
         else:
-            # m0 = args.ensemble_n_ensembles (default 5 = ceil(2/ρ0)), ρ0 = args.ensemble_subset_ratio
-            ensemble_n_ensembles = int(np.ceil(args.ensemble_n_ensembles * sf_t))
-            if force_full_refs:
-                ensemble_subset_ratio = 1.0
-            else:
-                subset_size = int(np.ceil(args.ensemble_subset_ratio * current_ref_size / sf_t))
-                subset_size = max(1, min(subset_size, current_ref_size))
-                ensemble_subset_ratio = subset_size / current_ref_size
-            logger.debug(f"Iteration {iteration}: paper schedule g_t={g_t:.2f}, sf_t={sf_t:.3f}, "
-                       f"ref_size={current_ref_size}, subset_ratio={ensemble_subset_ratio:.3f}, "
-                       f"n_ensembles={ensemble_n_ensembles}"
-                       f"{' (FULL REFS: too few for subsetting)' if force_full_refs else ''}")
+            subset_size = int(np.ceil(args.ensemble_subset_ratio * current_ref_size / sf_t))
+            subset_size = max(1, min(subset_size, current_ref_size))
+            ensemble_subset_ratio = subset_size / current_ref_size
+        logger.debug(f"Iteration {iteration}: paper schedule g_t={g_t:.2f}, sf_t={sf_t:.3f}, "
+                   f"ref_size={current_ref_size}, subset_ratio={ensemble_subset_ratio:.3f}, "
+                   f"n_ensembles={ensemble_n_ensembles}"
+                   f"{' (FULL REFS: too few for subsetting)' if force_full_refs else ''}")
 
         # Accumulate total ensembles run
         total_ensembles_run += ensemble_n_ensembles
@@ -1277,7 +1218,7 @@ def test_clu(args, seed=None):
         while oom_retry_count <= max_oom_retries:
             try:
                 # Use blocked processing for large datasets (but not when Bernoulli trials are requested)
-                if getattr(args, 'use_blocked_processing', False) and not ablation_use_voting and not args.use_bernoulli_trials:
+                if getattr(args, 'use_blocked_processing', False) and not args.use_bernoulli_trials:
                     block_size = getattr(args, 'block_size', 200_000)
                     mutual_pairs = ensemble_reference_selection_blocked(
                         ref_emb1, ref_emb2, emb1_unique, emb2_unique, ind_emb1_unique, ind_emb2_unique,
@@ -1288,19 +1229,6 @@ def test_clu(args, seed=None):
                         ensemble_strategy=args.ensemble_strategy,
                         block_size=block_size,
                         vote_threshold=args.ensemble_vote_threshold
-                    )
-                    pair_history = None
-                    posterior_stats = None
-                    pair_voting_refs = None
-                elif ablation_use_voting:
-                    # Ablation A0/A1: raw vote fraction with fixed threshold
-                    mutual_pairs = ensemble_reference_selection_voting(
-                        ref_emb1, ref_emb2, emb1_unique, emb2_unique, ind_emb1_unique, ind_emb2_unique,
-                        args, device, ind_nonref, vote_threshold=ablation_vote_threshold,
-                        n_ensembles=ensemble_n_ensembles, subset_ratio=ensemble_subset_ratio,
-                        ref_indices1=ref_indices1, ref_indices2=ref_indices2,
-                        ori_ref_emb1=ori_ref_emb1, ori_ref_emb2=ori_ref_emb2,
-                        ensemble_strategy=args.ensemble_strategy
                     )
                     pair_history = None
                     posterior_stats = None
@@ -1343,7 +1271,6 @@ def test_clu(args, seed=None):
                         max_iterations=args.max_iter,
                         total_ensembles_run=total_ensembles_run,
                         overlap_inference_method=args.overlap_inference_method,
-                        use_fixed_posterior_threshold=ablation_use_fixed_posterior_threshold,
                         cached_dist_matrices=bernoulli_dist_cache if (iteration > 1 and not use_local_neighborhoods) else None,
                         per_view_neighborhoods=per_view_active,
                         nn_search_fn=nn_search_fn if per_view_active else None,
@@ -1851,13 +1778,6 @@ if __name__ == "__main__":
 
     # All-points MNN baseline
     parser.add_argument("--use_all_points_mnn", action="store_true", help="Use all-points mutual nearest neighbor baseline (no ensembles, voting, or Bernoulli trials)")
-
-    # Ablation experiments
-    parser.add_argument("--ablation", type=str, default=None, choices=["A0", "A1", "A2", "A3", "A4", "Ax"],
-                        help="Ablation variant: A0=seeds-only, A1=+bootstrap, A2=+beta-bernoulli, "
-                             "A3=+otsu, A4=+adaptive-schedule=full-GEH, Ax=adaptive-schedule+fixed-threshold (interaction test)")
-
-
 
     # Precision control
     parser.add_argument("--fp16", type=str2bool, default=True,
