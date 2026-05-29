@@ -24,8 +24,7 @@ uv run veclink.py \
   --emb2 openai \
   --overlap_ratio 0.3 \
   --n_seeds 15 \
-  --seed 42 \
-  --use_bernoulli_trials
+  --seed 42
 ```
 
 ## Embeddings
@@ -46,7 +45,6 @@ For example: `corpus_embeddings_mistral_scifact.npy`, `corpus_embeddings_openai_
 | `--emb1` / `--emb2` | `mistral` / `openai` | Embedding model names |
 | `--overlap_ratio` | `0.3` | Fraction of data shared between the two sets |
 | `--n_seeds` | `None` | Number of seed anchor pairs |
-| `--use_bernoulli_trials` | `True` | Beta–Bernoulli posterior ensemble selection (paper default; pass `False` for the raw-vote baseline) |
 | `--max_iter` | `100` | Maximum refinement iterations |
 | `--seed` | `None` | Random seed for reproducibility |
 | `--use_gpu` | `True` | Enable GPU acceleration |

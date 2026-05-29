@@ -1,7 +1,6 @@
 from sklearn.cluster import KMeans
 import numpy as np
 import torch
-from collections import defaultdict
 from sklearn.cluster import SpectralClustering, MiniBatchKMeans
 from scipy.sparse import csr_matrix, eye
 from sklearn.metrics import v_measure_score
@@ -435,92 +434,4 @@ class Clusterer:
     def _predict_kmeans_sampled(self, data):
         data = self._maybe_torch_to_numpy(data)
         return self.model.predict(data)
-
-
-def determine_n_clusters(data, max_clusters=100):
-    """
-    Determine optimal number of clusters using eigenvalue heuristic.
-    
-    Args:
-        data: Input data matrix or affinity matrix
-        max_clusters: Maximum number of clusters to consider
-    
-    Returns:
-        int: Optimal number of clusters
-    """
-    if isinstance(data, csr_matrix):
-        # If data is already an affinity matrix, use it directly
-        affinity_matrix = data
-    else:
-        if isinstance(data, torch.Tensor):
-            data = data.detach().cpu().numpy()
-        
-        # Normalize data to unit norm
-        data_norm = np.linalg.norm(data, axis=1, keepdims=True)
-        data_norm[data_norm == 0] = 1  # Avoid division by zero
-        data_normalized = data / data_norm
-        
-        # Create affinity matrix using nearest neighbors
-        spectral = SpectralClustering(
-            n_clusters=2,  # Dummy value
-            affinity='nearest_neighbors',
-            assign_labels='kmeans'
-        )
-        spectral.fit(data_normalized)
-        affinity_matrix = spectral.affinity_matrix_
-    
-    # Compute normalized Laplacian
-    degrees = affinity_matrix.sum(axis=1).A1
-    # Add small epsilon to avoid division by zero
-    degrees = np.maximum(degrees, 1e-10)
-    D_inv_sqrt = csr_matrix((1/np.sqrt(degrees), (np.arange(len(degrees)), np.arange(len(degrees)))))
-    L = eye(len(degrees)) - D_inv_sqrt @ affinity_matrix @ D_inv_sqrt
-    
-    # Compute eigenvalues
-    eigenvalues = np.linalg.eigvalsh(L.toarray())
-    eigenvalues = np.sort(eigenvalues)
-    
-    # Remove very small eigenvalues (numerical noise)
-    eigenvalues = eigenvalues[eigenvalues > 1e-10]
-    
-    # Normalize eigenvalues to [0,1] range
-    if len(eigenvalues) > 0:
-        eigenvalues = (eigenvalues - eigenvalues[0]) / (eigenvalues[-1] - eigenvalues[0])
-    
-    # Find the largest gap between consecutive eigenvalues
-    if len(eigenvalues) > 1:
-        gaps = np.diff(eigenvalues[:min(max_clusters+1, len(eigenvalues))])
-        optimal_k = np.argmax(gaps) + 1
-    else:
-        optimal_k = 1
-    
-    # Ensure optimal_k is at least 2 and not too large
-    optimal_k = max(2, min(optimal_k, min(max_clusters, len(data) // 2)))
-    
-    return optimal_k
-
-
-def find_max_overlapped_cluster(data1: np.ndarray, data2: np.ndarray, n_clusters=8) -> list:
-    clusterer1 = Clusterer(method='kmeans', n_clusters=n_clusters)
-    clusterer2 = Clusterer(method='kmeans', n_clusters=n_clusters)
-    labels1 = clusterer1.fit(data1)
-    labels2 = clusterer2.fit(data2)
-    # mapping of indices to labels
-    mapping1 = defaultdict(list)
-    mapping2 = defaultdict(list)
-    for i, label in enumerate(labels1):
-        mapping1[label].append(i)
-    for i, label in enumerate(labels2):
-        mapping2[label].append(i)
-    max_matching_ind = None
-    max_matching_size = 0
-    for label1, indices in mapping1.items():
-        for label2, indices2 in mapping2.items():
-            intersection = set(indices) & set(indices2)
-            if len(intersection) > max_matching_size:
-                max_matching_size = len(intersection)
-                max_matching_ind = intersection
-    if max_matching_ind is None:
-        return []
-    return list(max_matching_ind)
 

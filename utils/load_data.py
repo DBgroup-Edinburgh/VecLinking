@@ -1,14 +1,9 @@
 import numpy as np
-import pandas as pd
 from scipy.spatial.distance import cdist
 import torch
-import torch.nn.functional as F
 import os
 from loguru import logger
 from typing import List, Tuple, Union, Dict
-import random
-from utils.clustering import find_max_overlapped_cluster
-from datasets import load_dataset, concatenate_datasets
 from sklearn.decomposition import PCA
 from sklearn.manifold import MDS
 import umap
@@ -490,55 +485,6 @@ class DataPartitioner:
             logger.warning(f"Excluded {excluded} answer docs not found in dataset")
 
         return list(valid_answer_indices)
-
-
-def create_matching_indices(partitions: List[np.ndarray], type: str = "cluster", size: float = 0.1, n_clusters: int = 16) -> List[np.ndarray]:
-    if type == "cluster":
-        # Find the largest overlapped cluster in the first and second partitions
-        matching_indices = []
-        ind = find_max_overlapped_cluster(partitions[0], partitions[1], n_clusters=n_clusters)
-    elif type == "random":
-        ind = np.random.choice(partitions[0], size=len(partitions[0]) * size, replace=False)
-    else:
-        raise ValueError(f"Invalid matching index type: {type}")
-    matching_indices = [ind.copy() for _ in partitions]
-    return matching_indices
-
-def load_raw_dataset(dataset_name: str, split: str = "train", data_dir: str = "data"):
-    labels = {
-        "big_patent": ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'y']
-    }
-    if dataset_name == "big_patent":
-        cpc_sections = labels[dataset_name]
-        all_datasets = []
-        for section in cpc_sections:
-            dataset = load_dataset("NortheasternUniversity/big_patent",
-                                    codes=section,
-                                    split='train',
-                                    verification_mode="no_checks",
-                                    cache_dir=data_dir,
-                                    trust_remote_code=True)
-            dataset = dataset.map(lambda x: {
-                "text": x["description"],
-                "label": section.upper()
-            }, remove_columns=dataset.column_names)
-            all_datasets.append(dataset)
-        full_dataset = concatenate_datasets(all_datasets)
-        corpus_data = full_dataset["text"]
-        corpus_labels = full_dataset["label"]
-    elif dataset_name == "arxivp2p" or dataset_name == "arxivs2s":
-        df = pd.read_json(f"{data_dir}/arxiv_data/arxiv-metadata-oai-snapshot.json", lines=True)
-        df['category_list'] = df['categories'].str.split()
-        df['primary_category'] = df['category_list'].str[0]
-        df['secondary_categories'] = df['category_list'].str[1:]
-        top_primary_categories = df['primary_category'].value_counts().nlargest(23).index.tolist()
-        primary_subset = df[df['primary_category'].isin(top_primary_categories)]
-        primary_subset['text'] = primary_subset['title'].str.strip() + ' ' + primary_subset['abstract'].str.strip()
-        corpus_data = primary_subset["text"].tolist()
-        corpus_labels = primary_subset["primary_category"].tolist()
-    else:
-        raise ValueError(f"Invalid dataset name: {dataset_name}")
-    return corpus_data, corpus_labels
 
 
 def align_dim(data1: Union[np.ndarray, torch.Tensor], data2: Union[np.ndarray, torch.Tensor] = None, method: str = 'pca', n_dim: int = 2) -> Tuple[Union[np.ndarray, torch.Tensor], Union[np.ndarray, torch.Tensor]]:

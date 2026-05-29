@@ -25,8 +25,6 @@ from utils.sample_methods import sample_ref_points
 from utils.ensemble_selection import (
     ensemble_reference_selection_voting,
     ensemble_reference_selection_bernoulli,
-    ensemble_reference_selection_all_points_mnn,
-    ensemble_reference_selection_blocked
 )
 from utils.procrustes_util import cluster_wise_procrustes_refinement
 
@@ -90,12 +88,6 @@ def auto_tune_for_scale(n_unique1, n_unique2, args):
             f"Auto-setting max_refs={auto_max_refs} for large dataset (N_unique={n_max:,}). "
             f"Override with --max_refs if needed."
         )
-
-    # Enable blocked processing for large datasets
-    if n_max > large_threshold:
-        if not hasattr(args, 'use_blocked_processing'):
-            args.use_blocked_processing = True
-            logger.debug(f"Enabled blocked corpus processing for large dataset (N_unique={n_max:,})")
 
 
 def run_subsampled_warmstart(emb1_unique, emb2_unique, ind_emb1_unique, ind_emb2_unique,
@@ -959,7 +951,7 @@ def test_clu(args, seed=None):
     # This enables the Bernoulli pipeline to work with few seeds on large corpora
     # by restricting MNN search to local neighborhoods around anchors.
     # Uses GPU brute-force matmul+topk instead of FAISS IVF (no slow training step).
-    use_local_neighborhoods = (n_max_unique > large_threshold and args.use_bernoulli_trials)
+    use_local_neighborhoods = (n_max_unique > large_threshold)
     nn_emb1_gpu = None
     nn_emb2_gpu = None
     k_neighbors = getattr(args, 'k_neighbors', 5000)
@@ -1072,14 +1064,6 @@ def test_clu(args, seed=None):
     # Track total ensembles run across all iterations (for adaptive posterior threshold)
     total_ensembles_run = 0
     concat_seed_pairs_enabled = args.concat_seed_pairs
-
-    # Helper to compute automatic ensemble counts when not user-specified
-    def compute_auto_n_ensembles(ref_size, subset_size, cap=50):
-        subset = max(1, subset_size)
-        if ref_size <= 0:
-            return 1
-        base = max(1, int(ref_size // subset * 2))
-        return min(cap, base)
 
     # Initialize distance cache for reference filtering
     ref_dist_cache = None
@@ -1217,77 +1201,42 @@ def test_clu(args, seed=None):
 
         while oom_retry_count <= max_oom_retries:
             try:
-                # Use blocked processing for large datasets (but not when Bernoulli trials are requested)
-                if getattr(args, 'use_blocked_processing', False) and not args.use_bernoulli_trials:
-                    block_size = getattr(args, 'block_size', 200_000)
-                    mutual_pairs = ensemble_reference_selection_blocked(
-                        ref_emb1, ref_emb2, emb1_unique, emb2_unique, ind_emb1_unique, ind_emb2_unique,
-                        args, device, ind_nonref,
-                        n_ensembles=ensemble_n_ensembles, subset_ratio=ensemble_subset_ratio,
-                        ref_indices1=ref_indices1, ref_indices2=ref_indices2,
-                        ori_ref_emb1=ori_ref_emb1, ori_ref_emb2=ori_ref_emb2,
-                        ensemble_strategy=args.ensemble_strategy,
-                        block_size=block_size,
-                        vote_threshold=args.ensemble_vote_threshold
-                    )
-                    pair_history = None
-                    posterior_stats = None
-                    pair_voting_refs = None
-                elif args.use_all_points_mnn:
-                    # Use all-points MNN baseline (no ensembles, voting, or Bernoulli trials)
-                    mutual_pairs = ensemble_reference_selection_all_points_mnn(
-                        ref_emb1, ref_emb2, emb1_unique, emb2_unique, ind_emb1_unique, ind_emb2_unique,
-                        args, device,
-                        ref_indices1=ref_indices1, ref_indices2=ref_indices2,
-                        ori_ref_emb1=ori_ref_emb1, ori_ref_emb2=ori_ref_emb2
-                    )
-                elif args.use_bernoulli_trials:
-                    per_view_active = use_local_neighborhoods
-                    pool_emb1 = emb1_unique
-                    pool_emb2 = emb2_unique
-                    pool_ind1 = ind_emb1_unique
-                    pool_ind2 = ind_emb2_unique
-                    if per_view_active:
-                        logger.info(f"Per-view neighborhoods active (iteration={iteration})")
-                        bernoulli_dist_cache = None
-                        # pair_history persists across iterations: per-view pair keys are
-                        # stable global indices, so the Beta-Bernoulli posterior accumulates
-                        # evidence over all iterations (cumulative), matching the paper.
+                per_view_active = use_local_neighborhoods
+                pool_emb1 = emb1_unique
+                pool_emb2 = emb2_unique
+                pool_ind1 = ind_emb1_unique
+                pool_ind2 = ind_emb2_unique
+                if per_view_active:
+                    logger.info(f"Per-view neighborhoods active (iteration={iteration})")
+                    bernoulli_dist_cache = None
+                    # pair_history persists across iterations: per-view pair keys are
+                    # stable global indices, so the Beta-Bernoulli posterior accumulates
+                    # evidence over all iterations (cumulative), matching the paper.
 
-                    if os.environ.get("VECLINK_DUMP_POSTERIORS_DIR"):
-                        os.environ["VECLINK_DUMP_ITER"] = str(iteration)
+                if os.environ.get("VECLINK_DUMP_POSTERIORS_DIR"):
+                    os.environ["VECLINK_DUMP_ITER"] = str(iteration)
 
-                    # Use Bernoulli trial-based ensemble selection
-                    mutual_pairs, pair_history, posterior_stats, pair_voting_refs, bernoulli_dist_cache = ensemble_reference_selection_bernoulli(
-                        ref_emb1, ref_emb2, pool_emb1, pool_emb2, pool_ind1, pool_ind2,
-                        args, device,
-                        n_ensembles=ensemble_n_ensembles, subset_ratio=ensemble_subset_ratio,
-                        ref_indices1=ref_indices1, ref_indices2=ref_indices2,
-                        ori_ref_emb1=ori_ref_emb1, ori_ref_emb2=ori_ref_emb2,
-                        pair_history=pair_history, posterior_threshold=args.posterior_threshold,
-                        ensemble_strategy=args.ensemble_strategy,
-                        posterior_strategy="iteration_based",
-                        current_iteration=iteration,
-                        max_iterations=args.max_iter,
-                        total_ensembles_run=total_ensembles_run,
-                        overlap_inference_method=args.overlap_inference_method,
-                        cached_dist_matrices=bernoulli_dist_cache if (iteration > 1 and not use_local_neighborhoods) else None,
-                        per_view_neighborhoods=per_view_active,
-                        nn_search_fn=nn_search_fn if per_view_active else None,
-                        view_k_neighbors=getattr(args, 'per_view_k', 200),
-                        full_emb1=_nn_databases['e1'] if per_view_active else None,
-                        full_emb2=_nn_databases['e2'] if per_view_active else None,
-                    )
-                else:
-                    # Use voting-based ensemble selection with configurable strategy
-                    mutual_pairs = ensemble_reference_selection_voting(
-                        ref_emb1, ref_emb2, emb1_unique, emb2_unique, ind_emb1_unique, ind_emb2_unique,
-                        args, device, ind_nonref, vote_threshold=args.ensemble_vote_threshold,
-                        n_ensembles=ensemble_n_ensembles, subset_ratio=ensemble_subset_ratio,
-                        ref_indices1=ref_indices1, ref_indices2=ref_indices2,
-                        ori_ref_emb1=ori_ref_emb1, ori_ref_emb2=ori_ref_emb2,
-                        ensemble_strategy=args.ensemble_strategy
-                    )
+                # Bernoulli trial-based ensemble selection
+                mutual_pairs, pair_history, posterior_stats, pair_voting_refs, bernoulli_dist_cache = ensemble_reference_selection_bernoulli(
+                    ref_emb1, ref_emb2, pool_emb1, pool_emb2, pool_ind1, pool_ind2,
+                    args, device,
+                    n_ensembles=ensemble_n_ensembles, subset_ratio=ensemble_subset_ratio,
+                    ref_indices1=ref_indices1, ref_indices2=ref_indices2,
+                    ori_ref_emb1=ori_ref_emb1, ori_ref_emb2=ori_ref_emb2,
+                    pair_history=pair_history, posterior_threshold=args.posterior_threshold,
+                    ensemble_strategy=args.ensemble_strategy,
+                    posterior_strategy="iteration_based",
+                    current_iteration=iteration,
+                    max_iterations=args.max_iter,
+                    total_ensembles_run=total_ensembles_run,
+                    overlap_inference_method=args.overlap_inference_method,
+                    cached_dist_matrices=bernoulli_dist_cache if (iteration > 1 and not use_local_neighborhoods) else None,
+                    per_view_neighborhoods=per_view_active,
+                    nn_search_fn=nn_search_fn if per_view_active else None,
+                    view_k_neighbors=getattr(args, 'per_view_k', 200),
+                    full_emb1=_nn_databases['e1'] if per_view_active else None,
+                    full_emb2=_nn_databases['e2'] if per_view_active else None,
+                )
                 # Success! Break out of retry loop
                 break
 
@@ -1329,16 +1278,13 @@ def test_clu(args, seed=None):
         # For Bernoulli path with local neighborhoods, mutual_pairs indices are relative
         # to the pool (pool_ind1/pool_ind2), not the full ind_emb1_unique/ind_emb2_unique.
         # Exception: per-view mode returns global indices directly.
-        if args.use_bernoulli_trials and per_view_active:
+        if per_view_active:
             # Phase 2 per-view: pairs already contain global indices
             new_ref_indices1 = np.array([mutual_pairs[i][1] for i in range(len(mutual_pairs))])
             new_ref_indices2 = np.array([mutual_pairs[i][0] for i in range(len(mutual_pairs))])
-        elif args.use_bernoulli_trials:
+        else:
             new_ref_indices1 = np.array([pool_ind1[mutual_pairs[i][1]] for i in range(len(mutual_pairs))])
             new_ref_indices2 = np.array([pool_ind2[mutual_pairs[i][0]] for i in range(len(mutual_pairs))])
-        else:
-            new_ref_indices1 = np.array([ind_emb1_unique[mutual_pairs[i][1]] for i in range(len(mutual_pairs))])
-            new_ref_indices2 = np.array([ind_emb2_unique[mutual_pairs[i][0]] for i in range(len(mutual_pairs))])
         
         # Accumulate ALL discovered pairs for neighborhood expansion (uncapped)
         if use_local_neighborhoods and len(new_ref_indices1) > 0:
@@ -1654,12 +1600,7 @@ def test_clu(args, seed=None):
         os.makedirs(ref_indices_dir, exist_ok=True)
 
         # Create filename based on method
-        if args.use_all_points_mnn:
-            method_str = "all_points_mnn"
-        elif args.use_bernoulli_trials:
-            method_str = "bernoulli"
-        else:
-            method_str = "voting"
+        method_str = "bernoulli"
         anchor_str = args.anchor_mode
         # Use n_seeds in filename if specified, otherwise use ref_ratio
         if getattr(args, 'n_seeds', None) is not None:
@@ -1744,10 +1685,8 @@ if __name__ == "__main__":
     parser.add_argument("--max_refs", type=int, default=None,
                         help="Maximum number of reference points to keep. Caps the reference set to prevent OOM "
                              "from growing distance matrices. If None, auto-determined based on available memory.")
-    parser.add_argument("--block_size", type=int, default=200_000,
-                        help="Block size for blocked corpus processing on large datasets (default: 200000)")
     parser.add_argument("--large_dataset_threshold", type=int, default=500_000,
-                        help="N_unique threshold above which blocked processing and warm-start are enabled (default: 500000)")
+                        help="N_unique threshold above which warm-start and local-neighborhood search are enabled (default: 500000)")
     parser.add_argument("--warmstart_size", type=int, default=0,
                         help="Subsample size for warm-start phase on large datasets (0=disabled, default: 0)")
     parser.add_argument("--warmstart_iters", type=int, default=3,
@@ -1758,14 +1697,13 @@ if __name__ == "__main__":
 
     # Reference filtering parameters
     parser.add_argument("--enable_ref_filtering", type=str2bool, default=False, help="Enable reference filtering based on distance quality")
-    parser.add_argument("--ref_filter_ratio", type=float, default=0.9, help="Keep top fraction of references (0.8 = keep top 80%)")
+    parser.add_argument("--ref_filter_ratio", type=float, default=0.9, help="Keep top fraction of references (0.8 = keep top 80%%)")
     
     # Reference filtering annealing parameters
     parser.add_argument("--ref_filter_annealing", type=str, default="quality_adaptive", 
                         choices=["none", "linear", "exponential", "cosine", "quality_adaptive"], 
                         help="Annealing strategy for ref_filter_ratio")
-    # Bernoulli trials ensemble selection
-    parser.add_argument("--use_bernoulli_trials", type=str2bool, nargs='?', const=True, default=True, help="Use Beta-Bernoulli posterior ensemble selection (paper default; pass 'False' for the raw-vote baseline)")
+    # Bernoulli posterior ensemble selection parameters
     parser.add_argument("--posterior_threshold", type=float, default=0.1, help="Posterior threshold for Bernoulli trial-based ensemble selection")
     parser.add_argument("--overlap_inference_method", type=str, default="otsu",
                         choices=["threshold", "adaptive", "otsu", "gmm", "elbow", "expected", "gap"],
@@ -1775,9 +1713,6 @@ if __name__ == "__main__":
                              "'otsu' uses Otsu's thresholding, 'gmm' uses Gaussian Mixture Model, "
                              "'elbow' uses elbow/knee detection, 'expected' uses sum of posteriors, "
                              "'gap' uses gap statistic")
-
-    # All-points MNN baseline
-    parser.add_argument("--use_all_points_mnn", action="store_true", help="Use all-points mutual nearest neighbor baseline (no ensembles, voting, or Bernoulli trials)")
 
     # Precision control
     parser.add_argument("--fp16", type=str2bool, default=True,
