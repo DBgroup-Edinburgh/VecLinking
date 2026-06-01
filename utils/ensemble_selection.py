@@ -1323,6 +1323,64 @@ def _generate_furthest_subsets(ref_emb1, n_ensembles, subset_size,
     return subset_indices_list
 
 
+def _torch_gpu_cosine_kmeans(ref_normed: np.ndarray,
+                             n_clusters: int,
+                             top_k: int,
+                             n_iter: int = 20,
+                             device: str = 'cuda',
+                             seed: int = 42,
+                             chunk: int = 131072) -> np.ndarray:
+    """GPU Lloyd's algorithm for cosine k-means on L2-normalized inputs.
+
+    Equivalent to faiss.Kmeans on normalized vectors (cosine = inner product),
+    but runs on GPU via torch so GPU utilization stays high during the partition
+    step. faiss-gpu 1.14.1 Kmeans crashes (CUDA error 209) on A100, so we
+    bypass it. Uses fp16 for the data tensor + matmul to keep memory bounded;
+    centroid accumulation stays in fp32 for numerical stability.
+
+    Returns (n, top_k) int64 array of top-k nearest centroid indices per point.
+    """
+    n, d = ref_normed.shape
+    rng = np.random.RandomState(seed)
+    init_idx = rng.choice(n, size=n_clusters, replace=False)
+
+    X = torch.from_numpy(ref_normed).to(device, non_blocking=True).half()
+    centroids = torch.from_numpy(ref_normed[init_idx]).to(device).float()
+
+    ones_chunk = torch.ones(chunk, dtype=torch.float32, device=device)
+
+    for _ in range(n_iter):
+        new_centroids = torch.zeros((n_clusters, d), dtype=torch.float32, device=device)
+        counts = torch.zeros(n_clusters, dtype=torch.float32, device=device)
+        c_half = centroids.half().T.contiguous()
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            sims = X[start:end] @ c_half
+            assign = sims.argmax(dim=1)
+            new_centroids.index_add_(0, assign, X[start:end].float())
+            counts.index_add_(0, assign, ones_chunk[:end - start])
+        empty_mask = counts == 0
+        if bool(empty_mask.any()):
+            n_empty = int(empty_mask.sum().item())
+            reinit_idx = rng.choice(n, size=n_empty, replace=False)
+            new_centroids[empty_mask] = torch.from_numpy(ref_normed[reinit_idx]).to(device).float()
+            counts[empty_mask] = 1.0
+        new_centroids = new_centroids / counts[:, None]
+        new_centroids = new_centroids / (new_centroids.norm(dim=1, keepdim=True) + 1e-8)
+        centroids = new_centroids
+
+    out = torch.empty((n, top_k), dtype=torch.long)
+    c_half = centroids.half().T.contiguous()
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        sims = X[start:end] @ c_half
+        _, topk = sims.topk(top_k, dim=1)
+        out[start:end] = topk.cpu()
+    del X, centroids, c_half
+    torch.cuda.empty_cache()
+    return out.numpy()
+
+
 def generate_ensemble_subsets(ref_emb1, n_ensembles, subset_size, strategy='random', distance_metric='cosine', use_gpu=False, device=None, force_include_first_k=0):
     """
     Generate n_ensembles subsets of reference embeddings based on different strategies.
@@ -1349,22 +1407,28 @@ def generate_ensemble_subsets(ref_emb1, n_ensembles, subset_size, strategy='rand
 
     elif strategy == 'cluster':
         # Cluster-based: cluster into n_ensembles clusters, each cluster is one subset
-        # Use FAISS GPU k-means for speed (much faster than sklearn for large n_clusters)
-        import faiss
         ref_normed = (ref_emb1 / (np.linalg.norm(ref_emb1, axis=1, keepdims=True) + 1e-8)).astype(np.float32)
         d = ref_normed.shape[1]
+        cluster_overlap_k = 2  # paper ρ=2
 
-        # NOTE: faiss.Kmeans(gpu=True) crashes with CUDA error 209 ("no kernel image
-        # available") on faiss-gpu 1.14.1 + A100 (SM80) — the prebuilt wheel lacks
-        # compiled L2Norm kernels for this SM. Force CPU Kmeans; still fast enough
-        # (O(ms) for n_ref ~10k with 20 iters) and avoids a hard crash in the
-        # auto-promoted cluster path when n_ref > 5000.
-        kmeans = faiss.Kmeans(d, n_ensembles, niter=20, verbose=False, seed=42)
-        kmeans.train(ref_normed)
-        # Assign each ref to top-k nearest clusters for overlap
-        # More overlap → each pair visible to more ensembles → better Bernoulli signal
-        cluster_overlap_k = 2
-        _, topk_clusters = kmeans.index.search(ref_normed, cluster_overlap_k)
+        # Prefer torch GPU Lloyd's (keeps GPU busy at scale; faiss.Kmeans(gpu=True)
+        # crashes with CUDA 209 on faiss-gpu 1.14.1 + A100, and CPU faiss.Kmeans on
+        # ~1M×1500 with hundreds of clusters takes minutes/iter and starves the GPU).
+        used_gpu_km = False
+        if use_gpu and torch.cuda.is_available():
+            try:
+                dev = device if (device is not None and str(device).startswith('cuda')) else 'cuda'
+                topk_clusters = _torch_gpu_cosine_kmeans(
+                    ref_normed, n_ensembles, top_k=cluster_overlap_k,
+                    n_iter=20, device=str(dev), seed=42)
+                used_gpu_km = True
+            except Exception as e:
+                logger.warning(f"GPU k-means failed ({e!r}); falling back to CPU faiss")
+        if not used_gpu_km:
+            import faiss
+            kmeans = faiss.Kmeans(d, n_ensembles, niter=20, verbose=False, seed=42)
+            kmeans.train(ref_normed)
+            _, topk_clusters = kmeans.index.search(ref_normed, cluster_overlap_k)
         # topk_clusters: (n_ref, cluster_overlap_k)
 
         # Group cluster members (each ref appears in cluster_overlap_k clusters)
@@ -2474,6 +2538,7 @@ def ensemble_reference_selection_bernoulli(ref_emb1, ref_emb2, emb1_unique, emb2
 
             _use_fp16 = getattr(args, 'fp16', True)
             _csls_k = getattr(args, 'csls_neighborhood', 0)
+            _use_rbf_hash = getattr(args, 'transformation', None) == 'rbf'
             _half_dtype = torch.float16 if _use_fp16 else torch.float32
             _NEG_INF = torch.finfo(_half_dtype).min
             _mnn_bytes = 2 if _use_fp16 else 4  # bytes per element in MNN matmul
@@ -2517,7 +2582,16 @@ def ensemble_reference_selection_bernoulli(ref_emb1, ref_emb2, emb1_unique, emb2
                     _cand = [_ens_data[_ens_order[j]] for j in range(_b0, _b1 + 1)]
                     _cp1 = max(len(d[0]) for d in _cand)
                     _cp2 = max(len(d[1]) for d in _cand)
-                    _cmem = _cp2 * _cp1 * _mnn_bytes * len(_cand)  # sim batch memory
+                    _cref = max(len(d[2]) for d in _cand)
+                    # Full per-item peak matching the initial estimate (_bmm_mem_per):
+                    # sim(p2×p1) + 2 dv(p×ref) + pool_emb(p×dim×4) + ref_emb(ref×dim×4).
+                    # The old estimate counted only the sim matrix and ignored the dv
+                    # distance-encode tensors (p×ref); when ref grows large at late
+                    # iters those dominate and OOM the 1.0 - bmm distance encode.
+                    _cmem = (_cp2 * _cp1 * _mnn_bytes
+                             + (_cp1 + _cp2) * _cref * _mnn_bytes
+                             + _cp1 * _edim1 * 4 + _cp2 * _edim2 * 4
+                             + _cref * (_edim1 + _edim2) * 4) * len(_cand)
                     if _cmem > _mem_budget:
                         break
                     _b1 += 1
@@ -2567,12 +2641,34 @@ def ensemble_reference_selection_bernoulli(ref_emb1, ref_emb2, emb1_unique, emb2
                     _dv2_batch = 1.0 - torch.bmm(_pool2_batch, _ref2_batch.transpose(1, 2))  # (B, bp2, bref)
                     del _pool1_batch, _pool2_batch, _ref1_batch, _ref2_batch
 
-                    # Mask padded ref columns to 0 before normalize (so they don't affect norm)
-                    for i in range(_bsize):
-                        _rr = _real_ref[i]
-                        if _rr < _bref:
-                            _dv1_batch[i, :, _rr:] = 0
-                            _dv2_batch[i, :, _rr:] = 0
+                    if _use_rbf_hash:
+                        # Paper Section 4 local-isometry RBF hash: exp(-d/sigma), with a
+                        # per-view median-heuristic bandwidth sigma_{t,k} over the view's own
+                        # nonzero distance-to-anchor entries (matches apply_distance_transformation).
+                        # Applied per (view, space); padded ref columns then zeroed so they don't
+                        # bias the hash (exp(0)=1 would otherwise pollute the signature/norm).
+                        for i in range(_bsize):
+                            _rr = _real_ref[i]
+                            _rp1 = _real_p1[i]
+                            _rp2 = _real_p2[i]
+                            _v1 = _dv1_batch[i, :_rp1, :_rr]
+                            _s1 = torch.median(_v1[_v1 > 0]) if bool((_v1 > 0).any()) else _v1.new_tensor(1.0)
+                            _s1 = torch.clamp(_s1, min=1e-8)
+                            _dv1_batch[i, :, :_rr] = torch.exp(-_dv1_batch[i, :, :_rr] / _s1)
+                            _v2 = _dv2_batch[i, :_rp2, :_rr]
+                            _s2 = torch.median(_v2[_v2 > 0]) if bool((_v2 > 0).any()) else _v2.new_tensor(1.0)
+                            _s2 = torch.clamp(_s2, min=1e-8)
+                            _dv2_batch[i, :, :_rr] = torch.exp(-_dv2_batch[i, :, :_rr] / _s2)
+                            if _rr < _bref:
+                                _dv1_batch[i, :, _rr:] = 0
+                                _dv2_batch[i, :, _rr:] = 0
+                    else:
+                        # Mask padded ref columns to 0 before normalize (so they don't affect norm)
+                        for i in range(_bsize):
+                            _rr = _real_ref[i]
+                            if _rr < _bref:
+                                _dv1_batch[i, :, _rr:] = 0
+                                _dv2_batch[i, :, _rr:] = 0
 
                     _dv1_batch = torch.nn.functional.normalize(_dv1_batch, p=2, dim=2).to(_half_dtype)
                     _dv2_batch = torch.nn.functional.normalize(_dv2_batch, p=2, dim=2).to(_half_dtype)
@@ -2631,14 +2727,17 @@ def ensemble_reference_selection_bernoulli(ref_emb1, ref_emb2, emb1_unique, emb2
                         _pe1 = _use_emb1[_pi1].float()
                         _pe2 = _use_emb2[_pi2].float()
 
+                        _seq_transform = 'rbf' if _use_rbf_hash else None
                         _dv1 = compute_distance_encoding(
                             emb=_pe1, ref_embeddings=_vr1,
                             distance_metric=args.distance_metric,
+                            transformation=_seq_transform,
                             use_gpu=True, device=device, is_normalized=is_normalized)
                         del _pe1
                         _dv2 = compute_distance_encoding(
                             emb=_pe2, ref_embeddings=_vr2,
                             distance_metric=args.distance_metric,
+                            transformation=_seq_transform,
                             use_gpu=True, device=device, is_normalized=is_normalized)
                         del _pe2
 

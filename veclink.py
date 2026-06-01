@@ -959,31 +959,29 @@ def test_clu(args, seed=None):
     if use_local_neighborhoods:
         logger.info(f"Preparing GPU tensors for local neighborhood search (k={k_neighbors})...")
 
-        # Normalize and convert to float32 on GPU for fast IP-based neighbor search
-        nn_emb1_gpu = torch.from_numpy(emb1_unique).float()
-        nn_emb1_gpu /= nn_emb1_gpu.norm(dim=1, keepdim=True).clamp(min=1e-8)
-        nn_emb1_gpu = nn_emb1_gpu.to(device)
+        # k-NN databases are ALWAYS FP16 (neighbor search only needs approximate
+        # indices, and fp16 halves resident GPU memory). Normalize in fp32 on CPU,
+        # cast to fp16 on CPU, THEN move to GPU — so the GPU never materializes the
+        # fp32 full-corpus tensor. A 4096-dim corpus is ~51GB in fp32; the old code
+        # put BOTH sides' fp32 on GPU and then made fp16 copies, peaking ~96GB and
+        # OOMing at load for small×large pairs (e.g. mistral×qwen). Building fp16
+        # directly caps resident GPU use at the fp16 databases (~32GB for 1024+4096).
+        def _build_fp16_nn_db(emb_np):
+            t = torch.from_numpy(emb_np).float()
+            t /= t.norm(dim=1, keepdim=True).clamp(min=1e-8)
+            return t.half().to(device)
+        nn_emb1_gpu = _build_fp16_nn_db(emb1_unique)
+        torch.cuda.empty_cache()
+        nn_emb2_gpu = _build_fp16_nn_db(emb2_unique)
+        torch.cuda.empty_cache()
 
-        nn_emb2_gpu = torch.from_numpy(emb2_unique).float()
-        nn_emb2_gpu /= nn_emb2_gpu.norm(dim=1, keepdim=True).clamp(min=1e-8)
-        nn_emb2_gpu = nn_emb2_gpu.to(device)
-
-        logger.info(f"  GPU neighborhood tensors: E1={nn_emb1_gpu.shape} ({nn_emb1_gpu.element_size()*nn_emb1_gpu.nelement()/1e9:.1f}GB), "
+        logger.info(f"  GPU neighborhood tensors (fp16): E1={nn_emb1_gpu.shape} ({nn_emb1_gpu.element_size()*nn_emb1_gpu.nelement()/1e9:.1f}GB), "
                    f"E2={nn_emb2_gpu.shape} ({nn_emb2_gpu.element_size()*nn_emb2_gpu.nelement()/1e9:.1f}GB)")
         gc.collect()
-        torch.cuda.empty_cache()
 
-        # nn_emb*_gpu are already normalized on GPU — use torch matmul+topk directly.
-        # k-NN databases are ALWAYS FP16: neighbor search only needs approximate indices,
-        # and FP16 frees ~18GB vs FP32 for the ensemble MNN computation.
         # The --fp16 flag controls ensemble MNN precision (distance encoding + CSLS), not k-NN.
         _use_fp16 = getattr(args, 'fp16', True)
-        _nn_databases = {
-            'e1': nn_emb1_gpu.half(),
-            'e2': nn_emb2_gpu.half(),
-        }
-        del nn_emb1_gpu, nn_emb2_gpu
-        torch.cuda.empty_cache()
+        _nn_databases = {'e1': nn_emb1_gpu, 'e2': nn_emb2_gpu}
         _ens_prec_str = "FP16" if _use_fp16 else "FP32"
         logger.info(f"Neighborhood search ready (torch FP16 GPU matmul). Ensemble MNN: {_ens_prec_str}")
 
