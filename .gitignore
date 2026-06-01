@@ -86,3 +86,6 @@ _*
 
 # Logs
 *.log
+
+# Run completion markers / sentinels
+*.done
