@@ -1519,8 +1519,8 @@ def test_clu(args, seed=None):
 
         # Write per-iteration results to CSV log
         import time as _time_mod
-        iter_log_path = f"cache/iter_log_{args.dataset}_{args.emb1}_{args.emb2}_s{args.n_seeds}.csv"
-        os.makedirs(os.path.dirname(iter_log_path), exist_ok=True)
+        iter_log_path = os.path.join(args.cache_dir, f"iter_log_{args.dataset}_{args.emb1}_{args.emb2}_s{args.n_seeds}.csv")
+        os.makedirs(args.cache_dir, exist_ok=True)
         write_header = not os.path.exists(iter_log_path) or iteration == 1
         with open(iter_log_path, 'a' if not write_header else 'w') as f:
             if write_header:
